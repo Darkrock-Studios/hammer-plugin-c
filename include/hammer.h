@@ -36,8 +36,11 @@
 //           "Map", "extension": "png", "mimeType": "image/png", "content": "<base64>"}, with
 //           "mimeType" application/octet-stream for an extension Hammer does not know, and
 //           "content" for hammer_base64.h to decode. Its prose has a line holding only an image as
-//           {"type": "image", "id": 5, "name": "Map"}, and its markdown as
-//           ![image](hammer://image/5), which hammer_image.h reads; either id is looked up in
+//           {"type": "image", "id": 5, "name": "Map"}, plus "width" (1 to 100, a percentage of the
+//           text width) and "align" ("left" or "right") when the author laid it out, which
+//           hammer_image_block_layout reads, and its markdown as ![image](hammer://image/5), or
+//           with a layout ![image](hammer://image/5?w=50&align=left), which hammer_image.h reads;
+//           either id is looked up in
 //           "images". An image inside a line, or one whose file could not be read, is its name as
 //           text, never a block. With `cover = true` as well, the cover is among them and
 //           "coverImageId" is its id, or null when there is none. Other formats get [] and null,
@@ -89,7 +92,7 @@
 #define HAMMER_API_VERSION 1
 
 // The SDK release these headers are from, for a plugin that keeps a copy of them.
-#define HAMMER_KIT_VERSION "0.9.0"
+#define HAMMER_KIT_VERSION "1.0.0"
 
 // What hammer_must_alloc reports; define it before including this header to say it for your plugin.
 #ifndef HAMMER_OUT_OF_MEMORY
