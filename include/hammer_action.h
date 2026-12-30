@@ -35,7 +35,7 @@ typedef struct {
   // The id of the button pressed; data is 0 on the first call, which opens the action or runs the
   // manifest's [[actions.field]] page.
   HammerText button;
-  // Reserved for fields that call the action when they change; data is 0.
+  // The key of the on_change field whose change made this call; data is 0 for any other. Needs Hammer 4.1.
   HammerText changed;
   // The UI's BCP 47 tag, for writing replies in the user's language; data is 0 when unknown.
   HammerText locale;
@@ -174,13 +174,85 @@ static inline int hammer_input_entity(const HammerActionRequest *request, const 
   return 0;
 }
 
+// A file the user picked in a file field. key, the field's, name, without its directory, and extension,
+// lowercase and without the dot (length 0 when it has none), are JSON string contents as sent; size is
+// in bytes. hammer_file_bytes reads the file's bytes.
+typedef struct {
+  HammerText key;
+  HammerText name;
+  HammerText extension;
+  uint64_t size;
+} HammerFile;
+
+// Reads the value at json, moving past it, as a file field's pick,
+// {"key":"book","name":"Book.zip","extension":"zip","size":3}. 0 for null, or anything else that is not
+// a file.
+static inline int hammer_file_read(HammerJson *json, HammerFile *file) {
+  *file = (HammerFile){0};
+  if (hammer_json_peek(json) != '{') {
+    hammer_json_skip(json);
+    return 0;
+  }
+  int has_size = 0;
+  const char *key;
+  uint64_t key_length;
+  hammer_json_enter_object(json);
+  while (hammer_json_next_key(json, &key, &key_length)) {
+    char c = hammer_json_peek(json);
+    if (c == '"' && hammer_json_key_is(key, key_length, "key")) {
+      hammer_json_string(json, &file->key.data, &file->key.length);
+    } else if (c == '"' && hammer_json_key_is(key, key_length, "name")) {
+      hammer_json_string(json, &file->name.data, &file->name.length);
+    } else if (c == '"' && hammer_json_key_is(key, key_length, "extension")) {
+      hammer_json_string(json, &file->extension.data, &file->extension.length);
+    } else if (hammer_json_key_is(key, key_length, "size")) {
+      has_size = hammer_json_uint(json, &file->size);
+    } else {
+      hammer_json_skip(json);
+    }
+  }
+  if (!json->error && file->key.data && file->name.data && file->extension.data && has_size) return 1;
+  *file = (HammerFile){0};
+  return 0;
+}
+
+// A file field's pick, and 1; 0 when the field is null or not there.
+static inline int hammer_input_file(const HammerActionRequest *request, const char *key, HammerFile *file) {
+  HammerJson json;
+  if (hammer_input(request, key, &json)) return hammer_file_read(&json, file);
+  *file = (HammerFile){0};
+  return 0;
+}
+
+// The input action.file takes for a picked file, {"key":"book"}.
+static inline void hammer_put_file_input(HammerBuffer *out, const HammerFile *file) {
+  hammer_put_text(out, "{\"key\":\"");
+  hammer_put(out, file->key.data, file->key.length);
+  hammer_put_text(out, "\"}");
+}
+
+#ifndef HAMMER_NATIVE
+// A picked file's bytes, through action.file: the reply's body, file->size bytes in hammer_alloc's
+// memory. Only the action call given the file can read it; in any other, body is 0 and json holds the
+// NotFound error. Needs Hammer 4.1.
+static inline HammerReply hammer_file_bytes(const HammerFile *file) {
+  HammerBuffer input = {0};
+  hammer_put_file_input(&input, file);
+  return hammer_reply_read(hammer_call("action.file", hammer_terminated(&input)));
+}
+#endif // HAMMER_NATIVE
+
 typedef enum {
   HAMMER_FIELD_TEXT,
   HAMMER_FIELD_BOOL,
   HAMMER_FIELD_INT,
   HAMMER_FIELD_CHOICE,
   HAMMER_FIELD_SCENES,
-  HAMMER_FIELD_ENTITY
+  HAMMER_FIELD_ENTITY,
+  // Needs Hammer 4.1.
+  HAMMER_FIELD_FILE,
+  // Markdown shown among the fields, taking no input; it has a key and markdown only. Needs Hammer 4.1.
+  HAMMER_FIELD_MARKDOWN
 } HammerFieldType;
 
 // What edits a text field: an ordinary text field, or the scene editor's, whose value is markdown,
@@ -193,9 +265,10 @@ typedef struct {
 } HammerOption;
 
 // A field of a page. Its value comes back in the next request's input under key: a string for text and
-// choice, a bool, an integer, for scenes a list of scene ids (one id or null when single), and for entity
-// one pick, {"kind":"entry","id":12}, or null (a list of picks when multiple). Members left 0 are left
-// out, so a designated initializer names only what it needs.
+// choice, a bool, an integer, for scenes a list of scene ids (one id or null when single), for entity
+// one pick, {"kind":"entry","id":12}, or null (a list of picks when multiple), and for file a file
+// that hammer_input_file reads, or null. Members left 0 are left out, so a designated initializer names
+// only what it needs.
 //
 //   static const char *const entries[] = {"entry"};
 //   static const char *const people[] = {"person"};
@@ -204,9 +277,10 @@ typedef struct {
 typedef struct {
   HammerFieldType type;
   const char *key;
+  // 0 only for a markdown field, which has none.
   const char *label;
   const char *hint;
-  // Text must not be blank, scenes empty, or an entity unpicked; Hammer checks before calling.
+  // Text must not be blank, scenes empty, or an entity or file unpicked; Hammer checks before calling.
   int required;
   // The initial value as JSON, such as "true", "8", "\"elvish\"", "[3,4]", or
   // "{\"kind\":\"entry\",\"id\":12}"; 0 for the type's own: false, min or 0, the first option, "", or
@@ -238,7 +312,22 @@ typedef struct {
   // An entity as a list of picks instead of one; only an entity reads it, since scenes are a list unless
   // single.
   int multiple;
+  // A file's extensions, lowercase and without the dot, such as "zip"; any file when extension_count is 0.
+  const char *const *extensions;
+  uint32_t extension_count;
+  // The largest file a file field takes, in MiB, from 1 to HAMMER_FILE_MAX_MIB; 0 for
+  // HAMMER_FILE_DEFAULT_MIB.
+  uint32_t max_mib;
+  // A markdown field's text.
+  const char *markdown;
+  // Calls the action when a bool, choice, scenes, or entity field changes, with changed set to its key.
+  // Needs Hammer 4.1.
+  int on_change;
 } HammerField;
+
+// The largest file a file field takes when it does not say, and the most its max_mib may be, in MiB.
+#define HAMMER_FILE_DEFAULT_MIB 8
+#define HAMMER_FILE_MAX_MIB 32
 
 // A button of a page: pressing it calls the action again with id as "button", the page's values as
 // "input", and its state as "state". One marked is_inline sits under the markdown, for acting on
@@ -288,14 +377,17 @@ static inline void hammer_put_json_texts(HammerBuffer *out, const char *key, con
 }
 
 static inline void hammer_put_field(HammerBuffer *out, const HammerField *field) {
-  static const char *const types[] = {"text", "bool", "int", "choice", "scenes", "entity"};
+  static const char *const types[] = {"text", "bool", "int", "choice", "scenes", "entity", "file", "markdown"};
   static const char *const formats[] = {"plain", "rich", "rich-extended"};
   hammer_put_text(out, "{\"key\":");
   hammer_put_json_text(out, field->key);
   hammer_put_text(out, ",\"type\":\"");
   hammer_put_text(out, types[field->type]);
-  hammer_put_text(out, "\",\"label\":");
-  hammer_put_json_text(out, field->label);
+  hammer_put_char(out, '"');
+  if (field->label) {
+    hammer_put_text(out, ",\"label\":");
+    hammer_put_json_text(out, field->label);
+  }
   if (field->hint) {
     hammer_put_text(out, ",\"hint\":");
     hammer_put_json_text(out, field->hint);
@@ -335,6 +427,16 @@ static inline void hammer_put_field(HammerBuffer *out, const HammerField *field)
   hammer_put_json_texts(out, ",\"tags\":", field->tags, field->tag_count);
   if (field->type == HAMMER_FIELD_SCENES && field->single) hammer_put_text(out, ",\"multiple\":false");
   if (field->type == HAMMER_FIELD_ENTITY && field->multiple) hammer_put_text(out, ",\"multiple\":true");
+  hammer_put_json_texts(out, ",\"extensions\":", field->extensions, field->extension_count);
+  if (field->max_mib) {
+    hammer_put_text(out, ",\"max_mib\":");
+    hammer_put_int(out, field->max_mib);
+  }
+  if (field->markdown) {
+    hammer_put_text(out, ",\"markdown\":");
+    hammer_put_json_text(out, field->markdown);
+  }
+  if (field->on_change) hammer_put_text(out, ",\"on_change\":true");
   hammer_put_char(out, '}');
 }
 
