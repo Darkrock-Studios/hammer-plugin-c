@@ -1,7 +1,7 @@
-// Image references in Markdown, needing no allocation. Hammer shows a project image as
-// `![image](hammer://image/<id>)`, or with the destination in angle brackets, `<hammer://image/<id>>`;
-// the alt text means nothing. Get an image's bytes with hammer_call's image.get, by its id. A
-// reference may carry the image's layout after a `?`, `hammer://image/<id>?w=50&align=left`, which
+// Image references in Markdown, needing no allocation, and an image's bytes read and written raw.
+// Hammer shows a project image as `![image](hammer://image/<id>)`, or with the destination in angle
+// brackets, `<hammer://image/<id>>`; the alt text means nothing. Get an image's bytes with
+// hammer_image_bytes, by its id. A reference may carry the image's layout after a `?`, `hammer://image/<id>?w=50&align=left`, which
 // hammer_image_layout reads, and an export's prose block for an image carries it as "width" and
 // "align", which hammer_image_block_layout reads.
 //
@@ -12,6 +12,7 @@
 #define HAMMER_IMAGE_H
 
 #include "hammer_json.h"
+#include "hammer_out.h"
 #include "hammer_text.h"
 
 #define HAMMER_IMAGE_PREFIX "hammer://image/"
@@ -188,5 +189,70 @@ static inline int32_t hammer_next_image_id(HammerText text, uint64_t *at) {
   *at = text.length;
   return -1;
 }
+
+// The image operations' inputs, without "content". Strings are JSON string contents, escapes and all,
+// as a request's are, so a project name read from one goes in as it is.
+static inline void hammer_image_put_string(HammerBuffer *out, const char *key, HammerText value) {
+  hammer_put_text(out, key);
+  hammer_put_char(out, '"');
+  hammer_put(out, value.data, value.length);
+  hammer_put_char(out, '"');
+}
+
+// image.bytes's input, {"project":"Storm","id":3}.
+static inline void hammer_put_image_bytes_input(HammerBuffer *out, HammerText project, int64_t id) {
+  hammer_image_put_string(out, "{\"project\":", project);
+  hammer_put_text(out, ",\"id\":");
+  hammer_put_int(out, id);
+  hammer_put_char(out, '}');
+}
+
+// image.add.bytes's input, {"project":"Storm","name":"Map","extension":"png"}.
+static inline void hammer_put_image_add_input(HammerBuffer *out, HammerText project, HammerText name, HammerText extension) {
+  hammer_image_put_string(out, "{\"project\":", project);
+  hammer_image_put_string(out, ",\"name\":", name);
+  hammer_image_put_string(out, ",\"extension\":", extension);
+  hammer_put_char(out, '}');
+}
+
+// image.replace.bytes's input, {"project":"Storm","id":3,"extension":"png"}.
+static inline void hammer_put_image_replace_input(HammerBuffer *out, HammerText project, int64_t id, HammerText extension) {
+  hammer_image_put_string(out, "{\"project\":", project);
+  hammer_put_text(out, ",\"id\":");
+  hammer_put_int(out, id);
+  hammer_image_put_string(out, ",\"extension\":", extension);
+  hammer_put_char(out, '}');
+}
+
+#ifndef HAMMER_NATIVE
+// Image id's bytes, through image.bytes: the reply's body, in hammer_alloc's memory. When the call
+// fails, body is 0 and json holds the error. Needs Hammer 4.1 and image.bytes or content:read.
+static inline HammerReply hammer_image_bytes(HammerText project, int64_t id) {
+  HammerBuffer input = {0};
+  hammer_put_image_bytes_input(&input, project, id);
+  return hammer_reply_read(hammer_call("image.bytes", hammer_terminated(&input)));
+}
+
+// Adds an image to the project from length bytes, through image.add.bytes. extension is jpg, jpeg,
+// png, webp, or svg, and must match the bytes. Returns a handle to the reply, as hammer_call does, whose
+// output is the new image, {"id":9,"name":"Map","extension":"png","inUse":false}. Needs Hammer 4.1 and
+// image.add.bytes or content:write.
+static inline ExtismHandle hammer_image_add_bytes(HammerText project, HammerText name, HammerText extension,
+                                                  const void *bytes, uint64_t length) {
+  HammerBuffer input = {0};
+  hammer_put_image_add_input(&input, project, name, extension);
+  return hammer_call_with_bytes("image.add.bytes", hammer_terminated(&input), bytes, length);
+}
+
+// Replaces image id's bytes with length bytes, keeping its id, through image.replace.bytes. extension
+// may differ from the image's current one. Returns a handle to the reply, as hammer_image_add_bytes
+// does. Needs Hammer 4.1 and image.replace.bytes or content:write.
+static inline ExtismHandle hammer_image_replace_bytes(HammerText project, int64_t id, HammerText extension,
+                                                      const void *bytes, uint64_t length) {
+  HammerBuffer input = {0};
+  hammer_put_image_replace_input(&input, project, id, extension);
+  return hammer_call_with_bytes("image.replace.bytes", hammer_terminated(&input), bytes, length);
+}
+#endif // HAMMER_NATIVE
 
 #endif // HAMMER_IMAGE_H

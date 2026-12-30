@@ -29,6 +29,11 @@ void hammer_put_char(HammerBuffer *buffer, char c);
 void hammer_put_int(HammerBuffer *buffer, int64_t n);
 // Appends text as a quoted JSON string, escaping what JSON requires.
 void hammer_put_json_string(HammerBuffer *buffer, const char *text, uint64_t length);
+// Appends text as it should read in Markdown, such as a name or a message on an action's page, with what
+// would format it escaped: \ * _ ` [ ] < > # | ~ = anywhere, and at the start of a line, after any
+// spaces, a - or +, or the . or ) after a number, which would start a list. The Kotlin kit's
+// markdownText and the Rust kit's markdown_text escape the same way.
+void hammer_put_markdown_text(HammerBuffer *buffer, const char *text, uint64_t length);
 // The buffer's text with a 0 after it, which is not counted in its length.
 const char *hammer_terminated(HammerBuffer *buffer);
 
@@ -63,6 +68,30 @@ void hammer_put_int(HammerBuffer *buffer, int64_t n) {
   } while (magnitude);
   if (n < 0) hammer_put_char(buffer, '-');
   while (length) hammer_put_char(buffer, digits[--length]);
+}
+
+void hammer_put_markdown_text(HammerBuffer *buffer, const char *text, uint64_t length) {
+  int line_start = 1;
+  for (uint64_t i = 0; i < length; i++) {
+    char c = text[i];
+    if (line_start && c >= '0' && c <= '9') {
+      uint64_t end = i;
+      while (end < length && text[end] >= '0' && text[end] <= '9') end++;
+      if (end < length && (text[end] == '.' || text[end] == ')')) {
+        hammer_put(buffer, text + i, end - i);
+        hammer_put_char(buffer, '\\');
+        hammer_put_char(buffer, text[end]);
+        i = end;
+        line_start = 0;
+        continue;
+      }
+    }
+    int formats = c == '\\' || c == '*' || c == '_' || c == '`' || c == '[' || c == ']' || c == '<' || c == '>' || c == '#' ||
+                  c == '|' || c == '~' || c == '=';
+    if (formats || (line_start && (c == '-' || c == '+'))) hammer_put_char(buffer, '\\');
+    hammer_put_char(buffer, c);
+    line_start = c == '\n' || (line_start && (c == ' ' || c == '\t'));
+  }
 }
 
 void hammer_put_json_string(HammerBuffer *buffer, const char *text, uint64_t length) {

@@ -161,6 +161,30 @@ static inline int64_t hammer_json_int(HammerJson *json) {
   return negative ? -value : value;
 }
 
+// Reads a whole non-negative number, written without a fraction or exponent as a size or count is,
+// into *value. 0, still moving past the value, for anything else, or a number too large for a uint64_t.
+static inline int hammer_json_uint(HammerJson *json, uint64_t *value) {
+  *value = 0;
+  char c = hammer_json_peek(json);
+  if (c < '0' || c > '9') {
+    hammer_json_skip(json);
+    return 0;
+  }
+  int fits = 1;
+  while (json->at < json->length && json->text[json->at] >= '0' && json->text[json->at] <= '9') {
+    uint64_t digit = (uint64_t)(json->text[json->at++] - '0');
+    if (*value > (UINT64_MAX - digit) / 10) fits = 0;
+    *value = *value * 10 + digit;
+  }
+  char next = json->at < json->length ? json->text[json->at] : 0;
+  if (next == '.' || next == 'e' || next == 'E') {
+    hammer_json_skip(json);
+    fits = 0;
+  }
+  if (!fits) *value = 0;
+  return fits;
+}
+
 static inline uint32_t hammer_json_hex(const char *digits) {
   uint32_t value = 0;
   for (int i = 0; i < 4; i++) {

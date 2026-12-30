@@ -9,7 +9,8 @@
 // memory, hammer_fail, resources, and what builds on them are there: no operations or cache.
 //
 // The rest of the kit: hammer_json.h reads JSON, hammer_out.h writes output, hammer_text.h finds
-// words in UTF-8 text, hammer_image.h finds image references in Markdown, hammer_base64.h decodes an
+// words in UTF-8 text, hammer_image.h finds image references in Markdown and reads and adds an image's
+// bytes, hammer_base64.h decodes an
 // export's images and encodes bytes, hammer_archive.h writes an archive exporter's reply,
 // hammer_action.h reads an `action` export's request and writes its replies, and hammer_diagnose.h
 // does a `diagnose` export's reading and writing.
@@ -92,7 +93,7 @@
 #define HAMMER_API_VERSION 1
 
 // The SDK release these headers are from, for a plugin that keeps a copy of them.
-#define HAMMER_KIT_VERSION "1.0.0"
+#define HAMMER_KIT_VERSION "1.1.0"
 
 // What hammer_must_alloc reports; define it before including this header to say it for your plugin.
 #ifndef HAMMER_OUT_OF_MEMORY
@@ -132,6 +133,31 @@ const char *hammer_resource_load(const char *name, uint64_t *length);
 // to how many. Returns 0 when the package has no such file, or it is empty.
 const char **hammer_resource_lines(const char *name, uint64_t *count);
 
+// A dispatch reply: json_length bytes of JSON at json, {"output": ...} or {"error": ...}, then, for an
+// operation whose descriptor says "bytes": "output", its bytes raw as the body, body_length of them at
+// body. body is 0 when the reply has none, as an error never does; an empty body is not 0.
+typedef struct {
+  const char *json;
+  uint64_t json_length;
+  const unsigned char *body;
+  uint64_t body_length;
+} HammerReply;
+
+// Splits a dispatch message of length bytes at its first 0x00 into its JSON, before it, and its body,
+// after it. JSON never holds a raw 0x00, so the first one ends it; without one there is no body.
+static inline HammerReply hammer_reply_split(const char *message, uint64_t length) {
+  HammerReply reply = {message, length, 0, 0};
+  for (uint64_t i = 0; i < length; i++) {
+    if (message[i] == 0) {
+      reply.json_length = i;
+      reply.body = (const unsigned char *)message + i + 1;
+      reply.body_length = length - i - 1;
+      break;
+    }
+  }
+  return reply;
+}
+
 #ifndef HAMMER_NATIVE
 
 // Raw progress report: a handle to {"fraction": 0.5, "message": "..."}, either key optional.
@@ -168,6 +194,16 @@ extern void hammer_cache_set(ExtismHandle key, ExtismHandle value);
 //   {"output": {...}}
 //   {"error": {"kind": "NotFound" | "InvalidInput" | "PermissionDenied" | "Failed", "message": "..."}}
 ExtismHandle hammer_call(const char *operation, const char *input_json);
+
+// Runs an operation whose descriptor says "bytes": "input", such as image.add.bytes: input_json leaves
+// out "content", and length bytes at body follow it raw instead. Returns a handle to the reply, as
+// hammer_call does. Needs Hammer 4.1.
+ExtismHandle hammer_call_with_bytes(const char *operation, const char *input_json, const void *body, uint64_t length);
+
+// Reads a reply handle into hammer_alloc's memory, frees the handle, and splits the reply with
+// hammer_reply_split. An operation whose descriptor says "bytes": "output", such as image.bytes, sends
+// its bytes as the body.
+HammerReply hammer_reply_read(ExtismHandle reply);
 
 // A handle to the value cached under key, or 0 when there is none. Free it with extism_free.
 ExtismHandle hammer_cache_read(const void *key, uint64_t key_length);
@@ -351,15 +387,19 @@ void hammer_progress(double fraction, const char *message) {
   extism_free(handle);
 }
 
-ExtismHandle hammer_call(const char *operation, const char *input_json) {
+// The request {"operation":"<operation>","input":<input_json>}, then a 0x00 and the body when has_body
+// is set, in one handle.
+static ExtismHandle hammer_request(const char *operation, const char *input_json, const void *body, uint64_t body_length,
+                                   int has_body) {
   static const char head[] = "{\"operation\":\"";
   static const char middle[] = "\",\"input\":";
   static const char tail[] = "}";
+  static const char zero = 0;
   const uint64_t operation_len = extism_strlen(operation);
   const uint64_t input_len = extism_strlen(input_json);
-  const uint64_t len = sizeof(head) - 1 + operation_len + sizeof(middle) - 1 + input_len + sizeof(tail) - 1;
+  const uint64_t json_len = sizeof(head) - 1 + operation_len + sizeof(middle) - 1 + input_len + sizeof(tail) - 1;
 
-  ExtismHandle request = extism_alloc(len);
+  ExtismHandle request = extism_alloc(json_len + (has_body ? 1 + body_length : 0));
   uint64_t at = 0;
   extism_store_to_handle(request, at, head, sizeof(head) - 1);
   at += sizeof(head) - 1;
@@ -370,10 +410,34 @@ ExtismHandle hammer_call(const char *operation, const char *input_json) {
   extism_store_to_handle(request, at, input_json, input_len);
   at += input_len;
   extism_store_to_handle(request, at, tail, sizeof(tail) - 1);
+  at += sizeof(tail) - 1;
+  if (has_body) {
+    extism_store_to_handle(request, at, &zero, 1);
+    if (body_length) extism_store_to_handle(request, at + 1, body, body_length);
+  }
+  return request;
+}
 
+ExtismHandle hammer_call(const char *operation, const char *input_json) {
+  ExtismHandle request = hammer_request(operation, input_json, 0, 0, 0);
   ExtismHandle reply = hammer_dispatch(request);
   extism_free(request);
   return reply;
+}
+
+ExtismHandle hammer_call_with_bytes(const char *operation, const char *input_json, const void *body, uint64_t length) {
+  ExtismHandle request = hammer_request(operation, input_json, body, length, 1);
+  ExtismHandle reply = hammer_dispatch(request);
+  extism_free(request);
+  return reply;
+}
+
+HammerReply hammer_reply_read(ExtismHandle reply) {
+  uint64_t length = extism_length(reply);
+  char *message = hammer_must_alloc(length);
+  extism_load_from_handle(reply, 0, message, length);
+  extism_free(reply);
+  return hammer_reply_split(message, length);
 }
 
 const char *hammer_resource_load(const char *name, uint64_t *length) {
